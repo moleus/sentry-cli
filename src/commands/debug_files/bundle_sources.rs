@@ -9,7 +9,7 @@ use log::{info, warn};
 use symbolic::debuginfo::sourcebundle::SourceBundleWriter;
 
 use crate::utils::dif::DifFile;
-use crate::utils::dif_upload::filter_bad_sources;
+use crate::utils::dif_upload::{filter_bad_sources, resolve_source_excludes};
 
 pub fn make_command(command: Command) -> Command {
     command
@@ -29,6 +29,18 @@ pub fn make_command(command: Command) -> Command {
                 .help(
                     "The path to the output folder.  If not provided the \
                      file is placed next to the input file.",
+                ),
+        )
+        .arg(
+            Arg::new("exclude")
+                .long("exclude")
+                .value_name("GLOB")
+                .action(ArgAction::Append)
+                .help(
+                    "Glob pattern for source files to exclude from the bundle \
+                     (e.g. '**/.rugby/**'). Can be repeated. Merged with the \
+                     `[dif] excluded_source_paths` config / \
+                     `SENTRY_DIF_EXCLUDED_SOURCE_PATHS` env var.",
                 ),
         )
 }
@@ -72,6 +84,14 @@ fn get_canonical_path<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
 pub fn execute(matches: &ArgMatches) -> Result<()> {
     let output_path = matches.get_one::<String>("output").map(Path::new);
 
+    let cli_excludes: Vec<String> = matches
+        .get_many::<String>("exclude")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let source_excludes = resolve_source_excludes(&cli_excludes)?;
+
     for orig_path in matches.get_many::<String>("paths").unwrap() {
         let orig_path: &Path = orig_path.as_ref();
         let canonical_path = get_canonical_path(orig_path)?;
@@ -112,7 +132,7 @@ pub fn execute(matches: &ArgMatches) -> Result<()> {
                 .write_object_with_filter(
                     &object,
                     &filename.to_string_lossy(),
-                    filter_bad_sources,
+                    |entry, embedded| filter_bad_sources(entry, embedded, &source_excludes),
                 )?;
 
             if !written {

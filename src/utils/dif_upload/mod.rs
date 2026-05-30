@@ -19,8 +19,9 @@ use std::process::Command;
 use std::str;
 use std::time::Duration;
 
-use anyhow::{bail, format_err, Error, Result};
+use anyhow::{bail, format_err, Context as _, Error, Result};
 use console::style;
+use glob::{MatchOptions, Pattern};
 use log::{debug, info, warn};
 use symbolic::common::{Arch, AsSelf, ByteView, DebugId, SelfCell, Uuid};
 use symbolic::debuginfo::macho::{BcSymbolMap, UuidMapping};
@@ -1016,13 +1017,51 @@ fn extract_embedded_ppdb<'a>(pe: &PeObject, pe_name: &str) -> Result<Option<DifM
     }
 }
 
+/// Glob matching options for source-exclude patterns: `**` crosses directory
+/// separators, a single `*` does not — the behavior users expect from globs.
+const EXCLUDE_MATCH_OPTIONS: MatchOptions = MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+/// Returns true if `path` matches any of the configured exclude glob patterns.
+fn is_excluded_source(path: &str, excludes: &[Pattern]) -> bool {
+    excludes
+        .iter()
+        .any(|pattern| pattern.matches_with(path, EXCLUDE_MATCH_OPTIONS))
+}
+
+/// Compiles the source-exclude glob patterns to apply when bundling sources,
+/// merging the given command-line patterns with the `[dif] excluded_source_paths`
+/// config / `SENTRY_DIF_EXCLUDED_SOURCE_PATHS` env var. Empty by default.
+/// Returns an error if any pattern is not a valid glob.
+pub fn resolve_source_excludes(cli_patterns: &[String]) -> Result<Vec<Pattern>> {
+    let config_patterns = Config::current().get_dif_excluded_source_paths();
+    cli_patterns
+        .iter()
+        .chain(config_patterns.iter())
+        .map(|pattern| {
+            Pattern::new(pattern)
+                .with_context(|| format!("Invalid source exclude glob pattern: {pattern}"))
+        })
+        .collect()
+}
+
 /// Default filter function to skip over bad sources we do not want to include.
 pub fn filter_bad_sources(
     entry: &FileEntry,
     embedded_source: &Option<SourceFileDescriptor>,
+    excludes: &[Pattern],
 ) -> bool {
     let max_size = Config::current().get_max_dif_item_size();
     let path = &entry.abs_path_str();
+
+    // Ignore source files matching the configured exclude patterns (none by default).
+    if is_excluded_source(path, excludes) {
+        debug!("Skipping excluded source file: {path}");
+        return false;
+    }
 
     // Ignore pch files.
     if path.ends_with(".pch") {
@@ -1056,6 +1095,7 @@ pub fn filter_bad_sources(
 fn create_source_bundles<'a>(
     difs: &[DifMatch<'a>],
     include_il2cpp_sources: bool,
+    source_excludes: &[Pattern],
 ) -> Result<Vec<DifMatch<'a>>> {
     let mut source_bundles = Vec::new();
 
@@ -1088,7 +1128,9 @@ fn create_source_bundles<'a>(
         // line information in the object file, or if none of the files could be resolved.
         let written = writer
             .with_skipped_file_callback(|skipped_info| info!("{skipped_info}"))
-            .write_object_with_filter(object, dif.file_name(), filter_bad_sources)?;
+            .write_object_with_filter(object, dif.file_name(), |entry, embedded| {
+                filter_bad_sources(entry, embedded, source_excludes)
+            })?;
         if !written {
             debug!("No sources found for {name}");
             continue;
@@ -1186,7 +1228,11 @@ fn upload_difs_chunked(
 
     // Resolve source code context if specified
     if options.include_sources {
-        let source_bundles = create_source_bundles(&processed, options.upload_il2cpp_mappings)?;
+        let source_bundles = create_source_bundles(
+            &processed,
+            options.upload_il2cpp_mappings,
+            &options.source_excludes,
+        )?;
         processed.extend(source_bundles);
     }
 
@@ -1268,6 +1314,7 @@ pub struct DifUpload<'a> {
     max_file_size: u64,
     max_wait: Duration,
     include_sources: bool,
+    source_excludes: Vec<Pattern>,
     wait: bool,
     upload_il2cpp_mappings: bool,
     no_upload: bool,
@@ -1304,6 +1351,7 @@ impl<'a> DifUpload<'a> {
             max_file_size: DEFAULT_MAX_DIF_SIZE,
             max_wait: DEFAULT_MAX_WAIT,
             include_sources: false,
+            source_excludes: Vec::new(),
             wait: false,
             upload_il2cpp_mappings: false,
             no_upload: false,
@@ -1390,6 +1438,14 @@ impl<'a> DifUpload<'a> {
     /// Defaults to `false`.
     pub fn include_sources(&mut self, include: bool) -> &mut Self {
         self.include_sources = include;
+        self
+    }
+
+    /// Set glob patterns for source files to exclude from source bundles.
+    ///
+    /// Defaults to empty (no source files excluded beyond the built-in filters).
+    pub fn source_excludes(&mut self, excludes: Vec<Pattern>) -> &mut Self {
+        self.source_excludes = excludes;
         self
     }
 
@@ -1542,5 +1598,57 @@ impl<'a> DifUpload<'a> {
         } else {
             options
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_excluded_source, Pattern};
+
+    fn patterns(globs: &[&str]) -> Vec<Pattern> {
+        globs.iter().map(|g| Pattern::new(g).unwrap()).collect()
+    }
+
+    #[test]
+    fn excludes_only_paths_matching_configured_globs() {
+        let excludes = patterns(&["**/.rugby/**", "**/*.sdk/**"]);
+
+        assert!(is_excluded_source(
+            "/Users/me/.rugby/Foo.framework/Headers/Foo.h",
+            &excludes,
+        ));
+        assert!(is_excluded_source(
+            "/Xcode/Platforms/iPhoneOS.sdk/usr/include/stdio.h",
+            &excludes,
+        ));
+        assert!(!is_excluded_source(
+            "/Users/me/project/App/View.swift",
+            &excludes
+        ));
+    }
+
+    #[test]
+    fn excludes_by_file_extension_glob() {
+        let excludes = patterns(&["**/*.h"]);
+
+        assert!(is_excluded_source(
+            "/Users/me/Foo.framework/Foo.h",
+            &excludes
+        ));
+        assert!(!is_excluded_source("/Users/me/App/View.swift", &excludes));
+    }
+
+    #[test]
+    fn single_star_does_not_cross_directory_separators() {
+        // `*` is scoped to one path segment; only `**` crosses `/`.
+        let excludes = patterns(&["/Users/*/View.swift"]);
+
+        assert!(is_excluded_source("/Users/me/View.swift", &excludes));
+        assert!(!is_excluded_source("/Users/me/App/View.swift", &excludes));
+    }
+
+    #[test]
+    fn excludes_nothing_when_unconfigured() {
+        assert!(!is_excluded_source("/Users/me/.rugby/Foo.h", &[]));
     }
 }

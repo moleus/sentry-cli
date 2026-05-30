@@ -49,6 +49,10 @@ Options:
                                  skip the upload in tests.
       --include-sources          Include sources from the local file system and upload them as
                                  source bundles.
+      --exclude <GLOB>           Glob pattern for source files to exclude from source bundles (e.g.
+                                 '**/.rugby/**'). Can be repeated. Only applies with
+                                 --include-sources. Merged with the `[dif] excluded_source_paths`
+                                 config / `SENTRY_DIF_EXCLUDED_SOURCE_PATHS` env var.
       --wait                     Wait for the server to fully process uploaded files. Errors can
                                  only be displayed if --wait or --wait-for is specified, but this
                                  will significantly slow down the upload process.

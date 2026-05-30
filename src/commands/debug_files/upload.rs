@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::constants::DEFAULT_MAX_WAIT;
 use crate::utils::args::ArgExt as _;
 use crate::utils::dif::{DifType, ObjectDifFeatures};
-use crate::utils::dif_upload::{DifFormat, DifUpload};
+use crate::utils::dif_upload::{resolve_source_excludes, DifFormat, DifUpload};
 use crate::utils::system::QuietExit;
 
 static DERIVED_DATA_FOLDER: &str = "Library/Developer/Xcode/DerivedData";
@@ -164,6 +164,18 @@ pub fn make_command(command: Command) -> Command {
                 ),
         )
         .arg(
+            Arg::new("exclude")
+                .long("exclude")
+                .value_name("GLOB")
+                .action(ArgAction::Append)
+                .help(
+                    "Glob pattern for source files to exclude from source bundles \
+                     (e.g. '**/.rugby/**'). Can be repeated. Only applies with \
+                     --include-sources. Merged with the `[dif] excluded_source_paths` \
+                     config / `SENTRY_DIF_EXCLUDED_SOURCE_PATHS` env var.",
+                ),
+        )
+        .arg(
             Arg::new("wait")
                 .long("wait")
                 .action(ArgAction::SetTrue)
@@ -269,6 +281,15 @@ pub fn execute(matches: &ArgMatches) -> Result<()> {
     });
 
     upload.include_sources(matches.get_flag("include_sources"));
+
+    let cli_excludes: Vec<String> = matches
+        .get_many::<String>("exclude")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    upload.source_excludes(resolve_source_excludes(&cli_excludes)?);
+
     upload.il2cpp_mapping(matches.get_flag("il2cpp_mapping"));
     upload.no_upload(matches.get_flag("no_upload"));
 

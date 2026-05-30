@@ -478,6 +478,30 @@ impl Config {
             .unwrap_or(DEFAULT_MAX_DIF_ITEM_SIZE)
     }
 
+    /// Returns glob patterns used to exclude source files from DIF source bundles.
+    ///
+    /// A source file is skipped when its path matches any of the returned glob
+    /// patterns (e.g. `**/.rugby/**`). Empty by default, so no extra files are
+    /// excluded. These are merged with any `--exclude` command-line patterns.
+    pub fn get_dif_excluded_source_paths(&self) -> Vec<String> {
+        env::var("SENTRY_DIF_EXCLUDED_SOURCE_PATHS")
+            .ok()
+            .or_else(|| {
+                self.ini
+                    .get_from(Some("dif"), "excluded_source_paths")
+                    .map(str::to_owned)
+            })
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|fragment| !fragment.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns the configured maximum number of retries for failed HTTP requests.
     pub fn max_retries(&self) -> u32 {
         self.max_retries
